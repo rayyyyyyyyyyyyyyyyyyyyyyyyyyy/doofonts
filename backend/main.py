@@ -13,6 +13,7 @@ import json
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -44,6 +45,14 @@ ocr_reader_th: easyocr.Reader | None = None
 ocr_reader_en: easyocr.Reader | None = None
 # ให้คำขอรอใช้ OCR ทีละคำขอ เพื่อไม่ให้ใช้ตัวอ่านเดียวกันพร้อมกัน
 ocr_lock = threading.Lock()
+# ทำงาน OCR และโมเดลในเธรดเดียวคงที่ เพราะการใช้ GPU ครั้งแรกในเธรดใหม่ช้าราว 0.8 วินาที
+# (asyncio.to_thread อาจได้เธรดใหม่ระหว่างใช้งาน แม้อุ่นเครื่องแล้ว)
+inference_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inference")
+
+
+async def run_in_inference_thread(func, *args):
+    """ส่งงานไปทำในเธรด inference โดยไม่ขวางการรับคำขออื่นของ API"""
+    return await asyncio.get_running_loop().run_in_executor(inference_executor, func, *args)
 
 
 def bbox_area(bbox: list[list[float]]) -> float:
@@ -242,8 +251,10 @@ async def lifespan(app: FastAPI):
 
     # โหลดทุกโมเดลและลองทำนายหนึ่งครั้ง ก่อนเปิดให้ผู้ใช้ส่งภาพ
     # บันทึกข้อผิดพลาดของแต่ละโมเดล โดยยังให้โมเดลอื่นทำงานได้
+    # ทำในเธรด inference เพื่อให้การอุ่นเครื่องเกิดในเธรดเดียวกับที่ใช้ตอบคำขอ
     preload_start = time.time()
-    model_load_errors = model_manager.preload_all()
+    model_load_errors = await run_in_inference_thread(model_manager.preload_all)
+    await run_in_inference_thread(run_ocr, Image.new("RGB", (64, 64), "white"))
     print(f"  Preloaded {model_manager.loaded_models} in {time.time() - preload_start:.1f}s")
     for model_id, err in model_load_errors.items():
         print(f"  WARNING: could not preload '{model_id}': {err}")
@@ -255,6 +266,7 @@ async def lifespan(app: FastAPI):
 
     # ทำงานเมื่อปิด server
     print("DooFonts API — Shutting down")
+    inference_executor.shutdown(wait=False)
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +329,7 @@ async def predict_all(
 
     # อ่าน OCR ให้เสร็จก่อน เพื่อไม่ให้รบกวนการวัดเวลาทำนายโมเดล
     ocr_start = time.time()
-    ocr = await asyncio.to_thread(run_ocr, image)
+    ocr = await run_in_inference_thread(run_ocr, image)
 
     ocr_time_ms = round((time.time() - ocr_start) * 1000, 1)
 
@@ -336,7 +348,7 @@ async def predict_all(
             results[model_id] = result
         return results
 
-    model_results = await asyncio.to_thread(run_models_sequentially)
+    model_results = await run_in_inference_thread(run_models_sequentially)
 
     # เวลา OCR นับครั้งเดียว และเวลาทำนายรวมทุกโมเดล
     # Total นับตั้งแต่เริ่มอ่านไฟล์จนประมวลผลเสร็จ ไม่รวมเวลาอัปโหลดผ่านเครือข่าย
@@ -369,9 +381,9 @@ async def predict(
     total_start = time.time()
     image = await read_upload_image(file)
 
-    # ส่งงาน OCR ไปทำในเธรดแยก เพื่อไม่ขวางการรับคำขออื่นของ API
+    # ส่งงาน OCR ไปทำในเธรด inference เพื่อไม่ขวางการรับคำขออื่นของ API
     ocr_start = time.time()
-    ocr = await asyncio.to_thread(run_ocr, image)
+    ocr = await run_in_inference_thread(run_ocr, image)
     ocr_time_ms = round((time.time() - ocr_start) * 1000, 1)
 
     # ตัดจากภาพต้นฉบับตามกรอบ OCR ก่อนส่งเข้าโมเดล
@@ -379,14 +391,14 @@ async def predict(
 
     # ใช้โมเดลที่โหลดไว้แล้ว หรือโหลดใหม่ถ้ายังไม่มี
     try:
-        predictor = await asyncio.to_thread(model_manager.get_predictor, model)
+        predictor = await run_in_inference_thread(model_manager.get_predictor, model)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
     try:
-        result = await asyncio.to_thread(predictor.predict, model_image, top_k)
+        result = await run_in_inference_thread(predictor.predict, model_image, top_k)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
 
